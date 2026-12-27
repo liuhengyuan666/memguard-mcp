@@ -31,23 +31,39 @@
 
 ## 📦 Installation & Setup
 
-### From npm (Recommended)
+### Build From Source (Recommended for latest changes / local use)
+
+Requires **Rust stable 1.85+** (the crate uses the 2024 edition; check with `rustc --version`).
+
+```bash
+git clone https://github.com/liuhengyuan666/memguard-mcp.git
+cd memguard-mcp
+cargo test            # optional but recommended
+cargo build --release
+```
+
+The optimized binary is:
+
+- Windows: `target/release/memguard-mcp.exe`
+- macOS / Linux: `target/release/memguard-mcp`
+
+Point your MCP host at the absolute path of that binary (see the Kilo Code
+example below). The binary is self-contained — no Node.js is required when you
+launch it directly.
+
+If you also want the companion Agent SOP, install the
+[memguard skill](https://github.com/liuhengyuan666/memguard) (`memguard/SKILL.md`
++ `references/` + `diagnostics/`).
+
+### From npm
 
 ```bash
 npm install -g @henry_lhy/memguard-mcp
 ```
 
-### Build From Source
-
-Ensure you have Rust and Cargo installed:
-
-```bash
-git clone https://github.com/liuhengyuan666/memguard-mcp.git
-cd memguard-mcp
-cargo build --release
-```
-
-The optimized binary will be at `target/release/memguard-mcp` (Linux/macOS) or `target/release/memguard-mcp.exe` (Windows).
+The npm package downloads a prebuilt release binary; for the newest fixes
+(including the v0.6.1 bootstrap hardening) build from source or wait for a
+release tag.
 
 ---
 
@@ -57,8 +73,8 @@ Once mounted via JSON-RPC over Stdio, `memguard-mcp` exposes 4 atomic capabiliti
 
 | Tool | Function | Key Parameters |
 |---|---|---|
-| `runtime_bootstrap` | Reads `memory/*.md`, rebuilds cache, returns summary with phase, constraints, `adr_count`/`trap_count`, latest ADR, active tasks (in priority order) | `project_root` (optional) |
-| `runtime_commit_event` | Unified state change entrypoint: TaskUpdated / AdrCommitted / TrapRecorded / PhaseChanged (phase names are auto-canonicalized) | `event_type` + `payload` |
+| `runtime_bootstrap` | Reads `memory/*.md`, rebuilds cache, returns summary with phase, constraints, `adr_count`/`trap_count`, latest ADR, active tasks, and the resolved `project_root` | `project_root` (optional) |
+| `runtime_commit_event` | Unified state change entrypoint: TaskCreated / TaskUpdated / AdrCommitted / TrapRecorded / PhaseChanged (phase names are auto-canonicalized) | `event_type` + `payload` |
 | `runtime_query_memory` | Keyword search over decisions and traps | `query_intent` (required), `limit` (optional, default 3) |
 | `runtime_task_lookup` | Look up a task by ID across active, done, and archived sources (v0.5.0) | `task_id` (required) |
 
@@ -67,6 +83,45 @@ Once mounted via JSON-RPC over Stdio, `memguard-mcp` exposes 4 atomic capabiliti
 ---
 
 ## ⚙️ Mounting into MCP Hosts
+
+### Kilo Code (VS Code) — project-level, locally built binary
+
+Project config: `<project>/.kilo/kilo.jsonc` (merge if the file already exists).
+Replace `<ABS_PATH_TO_MEMGUARD_MCP>` with the path to your cloned repo (forward
+slashes or escaped backslashes in JSON on Windows).
+
+```jsonc
+{
+  "mcp": {
+    "memguard": {
+      "type": "local",
+      "command": ["<ABS_PATH_TO_MEMGUARD_MCP>/target/release/memguard-mcp.exe"],
+      "enabled": true,
+      "timeout": 120000
+    }
+  }
+}
+```
+
+- macOS/Linux: the binary has no `.exe` suffix.
+- Prefer `npx`? On Windows use
+  `["cmd", "/c", "npx", "-y", "@henry_lhy/memguard-mcp"]`.
+- Kilo uses `environment` (not `env`) for extra env vars. Example explicit root
+  override: `"environment": { "MEMGUARD_PROJECT_ROOT": "<ABS_PROJECT_PATH>" }`.
+- Kilo Code's default tool-approval flow is used when no `permission` block is
+  configured; click **Approve Always** or configure `permission` rules with
+  `memguard_runtime_*` keys.
+- Install the companion skill in `.kilo/skills/memguard/` (or via
+  `skills.urls`) and add the `AGENTS.md` anchor — see the memguard repo's
+  `adapters/kilo/README.md` for the full walkthrough.
+
+Project-root resolution (v0.6.1+): explicit `project_root` tool arg → MCP
+client workspace root (`workspaceFolders` / `rootUri`) → `MEMGUARD_PROJECT_ROOT`
+→ startup CWD with project markers (`.git`, `memory/`, `.memguard/`,
+`.kilo/kilo.jsonc`, `kilo.jsonc`) → upward discovery from CWD. The user's home
+directory is never treated as a project root. If no root can be determined,
+tools return a clear error instead of creating `memory/` in an arbitrary
+directory.
 
 ### OpenCode Configuration (`opencode.json`)
 
@@ -97,6 +152,21 @@ Once mounted via JSON-RPC over Stdio, `memguard-mcp` exposes 4 atomic capabiliti
 
 ---
 
+## 🔄 Runtime Behavior (v0.6.1)
+
+- `initialize` is **side-effect free**: it records the client workspace root and
+  negotiates the protocol version (`2024-11-05` / `2025-03-26` / `2025-06-18`),
+  but does not create `memory/` or `.memguard/`.
+- Bootstrapping happens lazily on the first `tools/call`. `tools/list` and
+  `ping` never write to disk, and shutdown flushes are no-ops until a project
+  root has been loaded.
+- `runtime_bootstrap` returns `project_root` so agents can verify they are
+  writing to the right workspace.
+- Malformed `TaskCreated` / `AdrCommitted` payloads return structured
+  `required_fields` hints matching the actual schema.
+
+---
+
 ## ❓ Troubleshooting
 
 ### Agent says `Skill "memguard" not found`
@@ -111,7 +181,7 @@ Add this to your project's `opencode.json` alongside the `mcp` entry:
 {
   "skills": {
     "urls": [
-      "https://raw.githubusercontent.com/liuhengyuan666/memguard/main/"
+      "https://raw.githubusercontent.com/liuhengyuan666/memguard/main"
     ]
   }
 }

@@ -6,9 +6,10 @@ use crate::search::scorer::truncate;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
 
 // ── JSON-RPC 2.0 Types ────────────────────────────────────────────────────
 
@@ -48,11 +49,30 @@ struct JsonRpcError {
 /// responses to stdout.  All business logic is delegated to `StateManager`.
 pub struct McpServer {
     state_manager: Arc<StateManager>,
+    session: Mutex<SessionState>,
+}
+
+/// Per-MCP-session bootstrap state.
+///
+/// `initialize` only records what the client told us; the filesystem is not
+/// touched until the first `tools/call` (see `ensure_bootstrapped`).  This
+/// prevents hosts that merely connect/list tools from creating `memory/` or
+/// `.memguard/` in an unresolved directory.
+#[derive(Default)]
+struct SessionState {
+    /// Workspace root supplied by the MCP client via `workspaceFolders` /
+    /// `rootUri` during `initialize`.
+    workspace_root: Option<PathBuf>,
+    /// True once the state manager has loaded a project root.
+    bootstrapped: bool,
 }
 
 impl McpServer {
     pub fn new(state_manager: Arc<StateManager>) -> Self {
-        Self { state_manager }
+        Self {
+            state_manager,
+            session: Mutex::new(SessionState::default()),
+        }
     }
 
     /// Run the server loop: read JSON-RPC lines from stdin, dispatch, write
@@ -185,6 +205,7 @@ impl McpServer {
     ) -> Result<Value, McpError> {
         match method {
             "initialize" => self.handle_initialize(params).await,
+            "ping" => Ok(serde_json::json!({})),
             "tools/list" => self.handle_tools_list().await,
             "tools/call" => self.handle_tools_call(params).await,
             _ => Err(McpError::MethodNotFound(format!(
@@ -198,18 +219,24 @@ impl McpServer {
 
     /// MCP initialize handshake.
     ///
-    /// Uses `workspaceFolders` or `rootUri` from the client to determine
-    /// the authoritative project root.  Bootstraps runtime state from that
-    /// directory's `memory/*.md` files.  This is the SINGLE bootstrap point —
-    /// `server.run()` does NOT bootstrap, so the server always starts from
-    /// the correct workspace.
+    /// Records the workspace root (if supplied) and negotiates the protocol
+    /// version.  **Does not touch the filesystem**: bootstrapping is deferred
+    /// to the first `tools/call` (`ensure_bootstrapped`).  This makes the
+    /// handshake safe on hosts that connect or list tools without a resolved
+    /// project root, and avoids creating `memory/` in the wrong directory.
     async fn handle_initialize(
         &self,
         params: Option<Value>,
     ) -> Result<Value, McpError> {
         let mut workspace_root: Option<PathBuf> = None;
+        let mut requested_protocol: Option<String> = None;
 
         if let Some(p) = params {
+            requested_protocol = p
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
             let maybe_uri = p
                 .get("workspaceFolders")
                 .and_then(|wf| wf.as_array())
@@ -219,78 +246,121 @@ impl McpServer {
                 .or_else(|| p.get("rootUri").and_then(|uri| uri.as_str()));
 
             if let Some(uri) = maybe_uri {
-                let inferred = uri
-                    .strip_prefix("file:///")
-                    .or_else(|| uri.strip_prefix("file://"))
-                    .unwrap_or(uri);
-                let inferred_path = PathBuf::from(inferred);
-                let inferred_path = inferred_path.canonicalize().unwrap_or_else(|e| {
+                let candidate = parse_workspace_uri(uri);
+                let resolved = candidate.canonicalize().unwrap_or_else(|e| {
                     eprintln!(
-                        "[memguard] WARNING: cannot canonicalize workspace path '{}': {} —using raw path",
-                        inferred, e
+                        "[memguard] WARNING: cannot canonicalize workspace path '{}': {} — using raw path",
+                        candidate.display(),
+                        e
                     );
-                    PathBuf::from(inferred)
+                    candidate.clone()
                 });
-                workspace_root = Some(inferred_path);
+                if resolved.is_dir() {
+                    workspace_root = Some(resolved);
+                } else {
+                    eprintln!(
+                        "[memguard] WARNING: workspace path from client is not a directory: {} — ignoring",
+                        resolved.display()
+                    );
+                }
             }
         }
 
-        // Bootstrap from the authoritative workspace root.
-        if let Some(root) = workspace_root {
-            let current = self.state_manager.project_root.read().await.clone();
-            if root != current {
-                eprintln!(
-                    "[memguard] MCP workspace differs from startup root. \
-                     Switching: {} -> {}",
-                    current.display(),
-                    root.display()
-                );
-                if let Err(e) = self.state_manager.switch_project(root).await {
-                    eprintln!(
-                        "[memguard] ERROR bootstrapping from workspace: {}",
-                        e
-                    );
-                }
-            } else {
-                eprintln!(
-                    "[memguard] MCP workspace aligns with startup root: {}",
-                    root.display()
-                );
-                if let Err(e) = self.state_manager.bootstrap().await {
-                    eprintln!(
-                        "[memguard] ERROR bootstrapping from aligned root: {}",
-                        e
-                    );
-                }
-            }
+        {
+            let mut session = self.session.lock().await;
+            session.workspace_root = workspace_root.clone();
+            session.bootstrapped = false;
+        }
+
+        if let Some(root) = &workspace_root {
+            eprintln!(
+                "[memguard] MCP initialize: recorded workspace root {} (bootstrap deferred until first tool call)",
+                root.display()
+            );
         } else {
             eprintln!(
-                "[memguard] WARNING: MCP client did not provide workspaceFolders or rootUri."
+                "[memguard] MCP initialize: no usable workspaceFolders/rootUri; project root will be resolved from MEMGUARD_PROJECT_ROOT or startup CWD on first tool call"
             );
-            eprintln!(
-                "[memguard] Bootstrapping from startup project root (CWD): \
-                 ensure OpenCode spawns this server with the project directory as CWD."
-            );
-            if let Err(e) = self.state_manager.bootstrap().await {
-                eprintln!(
-                    "[memguard] ERROR bootstrapping from startup root: {}",
-                    e
-                );
-            }
         }
 
-        eprintln!("[memguard] Runtime state bootstrapped.");
-
+        let protocol_version =
+            negotiate_protocol_version(requested_protocol.as_deref());
         Ok(serde_json::json!({
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": protocol_version,
             "capabilities": {
                 "tools": {}
             },
             "serverInfo": {
                 "name": "memguard-mcp",
-                "version": "0.6.0"
-            }
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "instructions": "MemGuard project-memory MCP server. Load the memguard skill (SOP) and call runtime_bootstrap at session start; use runtime_query_memory before architectural decisions and runtime_commit_event after decisions, task changes, or traps. Never edit memory/*.md directly."
         }))
+    }
+
+    /// Resolve the project root and load state on first tool use.
+    ///
+    /// Root precedence:
+    /// 1. explicit `project_root` argument on `runtime_bootstrap`
+    /// 2. workspace root supplied by the MCP client during `initialize`
+    /// 3. `MEMGUARD_PROJECT_ROOT` environment override
+    /// 4. startup root/cwd if it contains a project marker
+    /// 5. nearest ancestor of the startup root containing a project marker
+    ///
+    /// If none of these yields a directory with a project marker, the call
+    /// fails instead of creating `memory/` in an unrelated directory.
+    async fn ensure_bootstrapped(
+        &self,
+        explicit_root: Option<PathBuf>,
+    ) -> Result<(), McpError> {
+        let mut session = self.session.lock().await;
+        if session.bootstrapped {
+            return Ok(());
+        }
+
+        let current = self.state_manager.project_root.read().await.clone();
+        let env_override = std::env::var("MEMGUARD_PROJECT_ROOT")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+
+        let target = if let Some(root) = explicit_root {
+            canonical_dir(&root, "project_root argument")?
+        } else if let Some(root) = session.workspace_root.clone() {
+            canonical_dir(&root, "MCP workspace root")?
+        } else if env_override {
+            canonical_dir(&current, "MEMGUARD_PROJECT_ROOT")?
+        } else if !is_home_dir(&current) && has_project_marker(&current) {
+            canonical_dir(&current, "startup root")?
+        } else if let Some(found) = discover_project_root(&current) {
+            canonical_dir(&found, "discovered project root")?
+        } else {
+            return Err(McpError::Internal(format!(
+                "Cannot determine project root from '{}': no .git, memory/context.md, .memguard/, .kilo/kilo.jsonc or kilo.jsonc found (home directory is never treated as a project root). Set MEMGUARD_PROJECT_ROOT, pass project_root to runtime_bootstrap, or open the project folder in your IDE.",
+                current.display()
+            )));
+        };
+
+        eprintln!(
+            "[memguard] Resolving project root: {} (startup root was {})",
+            target.display(),
+            current.display()
+        );
+
+        let result = if target != current {
+            self.state_manager.switch_project(target.clone()).await
+        } else {
+            self.state_manager.bootstrap().await
+        };
+        result.map_err(|e| {
+            McpError::Internal(format!(
+                "Failed to initialize project root '{}': {}",
+                target.display(),
+                e
+            ))
+        })?;
+
+        session.bootstrapped = true;
+        Ok(())
     }
 
     /// Return the tool list per MCP specification.
@@ -331,7 +401,7 @@ impl McpServer {
                 },
                 {
                     "name": "runtime_query_memory",
-                    "description": "Semantic search over decisions and traps. Call before writing core code to check history.",
+                    "description": "Keyword + fuzzy search over decisions and traps. Call before writing core code to check history.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -384,6 +454,31 @@ impl McpServer {
             .ok_or_else(|| McpError::InvalidParams("Missing tool name".into()))?;
 
         let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+
+        if !matches!(
+            tool_name,
+            "runtime_bootstrap"
+                | "runtime_commit_event"
+                | "runtime_query_memory"
+                | "runtime_task_lookup"
+        ) {
+            return Err(McpError::MethodNotFound(format!(
+                "Unknown tool: {}",
+                tool_name
+            )));
+        }
+
+        // A `runtime_bootstrap` call may carry an explicit project_root to
+        // correct a bad default root; honor it during lazy bootstrap too.
+        let explicit_root = if tool_name == "runtime_bootstrap" {
+            arguments
+                .get("project_root")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+        } else {
+            None
+        };
+        self.ensure_bootstrapped(explicit_root).await?;
 
         match tool_name {
             "runtime_bootstrap" => self.tool_runtime_bootstrap(arguments).await,
@@ -439,6 +534,8 @@ impl McpServer {
                 })?;
         }
 
+        let project_root = self.state_manager.project_root.read().await.clone();
+
         let state = self.state_manager.state.read().await;
         let decisions = self.state_manager.decisions.read().await;
         let traps = self.state_manager.traps.read().await;
@@ -491,6 +588,7 @@ impl McpServer {
                     "trap_count": trap_count,
                     "memory_health": health,
                     "active_tasks": tasks,
+                    "project_root": display_path(&project_root),
                     "memguard_version": env!("CARGO_PKG_VERSION"),
                     "schema_version": "1",
                 })).unwrap_or_default()
@@ -523,15 +621,14 @@ impl McpServer {
                         }),
                     ),
                     "TaskCreated" => (
-                        vec!["id"],
+                        vec!["id", "description"],
                         serde_json::json!({
                             "id": "TASK-001",
-                            "title": "Short description",
-                            "description": "Longer description"
+                            "description": "Short task description"
                         }),
                     ),
                     "AdrCommitted" => (
-                        vec!["id", "title", "status"],
+                        vec!["id", "title", "status", "context", "decision", "tags"],
                         serde_json::json!({
                             "id": "ADR-001",
                             "title": "Decision title",
@@ -544,12 +641,11 @@ impl McpServer {
                     "TrapRecorded" => (
                         vec!["error_signature", "solution"],
                         serde_json::json!({
-                            "id": "TRAP-001",
-                            "title": "Error title",
-                            "context": "When it happened",
                             "error_signature": "Error message pattern",
                             "solution": "How to fix it",
-                            "tags": ["bug"]
+                            "context": "When it happened",
+                            "root_cause": "Why it happened",
+                            "prevention": "How to avoid it"
                         }),
                     ),
                     "PhaseChanged" => (
@@ -803,6 +899,192 @@ fn parse_event(event_type: &str, payload: &Value) -> Result<RuntimeEvent, McpErr
             other
         ))),
     }
+}
+
+// ── Workspace root / protocol helpers ─────────────────────────────────────
+
+/// MCP protocol versions this server can speak.  The client's requested
+/// version is echoed when supported; otherwise we fall back to the oldest
+/// (most widely supported) version.
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18"];
+
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    match requested {
+        Some(v) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v) => {
+            SUPPORTED_PROTOCOL_VERSIONS
+                .iter()
+                .find(|s| **s == v)
+                .copied()
+                .unwrap_or("2024-11-05")
+        }
+        _ => "2024-11-05",
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode `%XX` escapes (UTF-8 bytes) in a file URI path.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) =
+                (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Convert an MCP workspace URI (usually `file:///...`) or raw path into a
+/// local path.  Handles percent-encoding, POSIX leading slash, Windows
+/// drive-letter paths (`/C:/...` → `C:/...`), `file://localhost/...`, and
+/// UNC-style `file://server/share`.
+fn parse_workspace_uri(uri: &str) -> PathBuf {
+    let path_part = if let Some(rest) = uri.strip_prefix("file://") {
+        if let Some(after_localhost) = rest.strip_prefix("localhost/") {
+            format!("/{}", after_localhost)
+        } else if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            let bytes = rest.as_bytes();
+            let looks_like_drive = bytes.len() >= 2
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':';
+            if looks_like_drive {
+                rest.to_string()
+            } else {
+                format!("//{}", rest) // UNC share: file://server/share
+            }
+        }
+    } else {
+        uri.to_string()
+    };
+
+    let decoded = percent_decode(&path_part);
+
+    // Windows drive path arrived as `/C:/...` — drop the leading slash.
+    let normalized = if decoded.len() >= 4 && decoded.starts_with('/') {
+        let b = decoded.as_bytes();
+        if b[1].is_ascii_alphabetic()
+            && b[2] == b':'
+            && (b[3] == b'/' || b[3] == b'\\')
+        {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        }
+    } else {
+        decoded
+    };
+
+    PathBuf::from(normalized)
+}
+
+/// Human-readable path without Windows verbatim prefixes (`\\?\` /
+/// `\\?\UNC\`) so agents and configs see ordinary paths.
+fn display_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
+    }
+}
+
+fn canonical_dir(path: &Path, label: &str) -> Result<PathBuf, McpError> {
+    let canonical = path.canonicalize().map_err(|e| {
+        McpError::InvalidParams(format!(
+            "Invalid {} '{}': {}",
+            label,
+            path.display(),
+            e
+        ))
+    })?;
+    if !canonical.is_dir() {
+        return Err(McpError::InvalidParams(format!(
+            "{} '{}' is not a directory",
+            label,
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+/// Markers that identify a directory as a project root.  Used only for the
+/// low-trust CWD/upward-discovery fallback; client-supplied workspace roots
+/// and explicit overrides are trusted after validating the directory exists.
+///
+/// A bare `.kilo/` directory is intentionally NOT a marker: Kilo Code also
+/// uses `~/.kilo/` for global skills, so counting it could turn a user's home
+/// directory into a false project root.
+fn has_project_marker(dir: &Path) -> bool {
+    dir.join(".git").exists()
+        || dir.join(".memguard").exists()
+        || dir.join("memory/context.md").exists()
+        || dir.join("memory/decisions.md").exists()
+        || dir.join(".kilo/kilo.jsonc").exists()
+        || dir.join("kilo.jsonc").exists()
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn is_home_dir(dir: &Path) -> bool {
+    let Some(home) = home_dir() else {
+        return false;
+    };
+    let home = home.canonicalize().unwrap_or(home);
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    dir == home
+}
+
+/// Walk upward from `start` to find the nearest directory containing a
+/// project marker.  The user's home directory and its ancestors (including
+/// the filesystem root) are never candidates: a stray `~/memory` from an old
+/// experiment must not turn global MCP hosts (whose CWD is often `$HOME`)
+/// into bogus project roots.
+fn discover_project_root(start: &Path) -> Option<PathBuf> {
+    let home = home_dir().and_then(|h| h.canonicalize().ok());
+    let start_canon = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+
+    for dir in start_canon.ancestors() {
+        if dir.parent().is_none() {
+            break; // filesystem root
+        }
+        let dir_canon = dir.to_path_buf();
+        if let Some(home) = &home {
+            if dir_canon == *home || home.starts_with(&dir_canon) {
+                break; // stop before home (or any ancestor of home)
+            }
+        }
+        if has_project_marker(dir) {
+            return Some(dir_canon);
+        }
+    }
+    None
 }
 
 // ── Error Type ────────────────────────────────────────────────────────────
@@ -1185,5 +1467,194 @@ mod tests {
             let status = task["status"].as_str().unwrap_or("");
             assert_ne!(status, "Done", "Done tasks must not appear in bootstrap output");
         }
+    }
+
+    // ── Kilo / cross-host bootstrap hardening tests ─────────────────────
+
+    fn file_uri_for(path: &std::path::Path) -> String {
+        let s = path.to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{}", s)
+        } else {
+            format!("file:///{}", s)
+        }
+    }
+
+    #[test]
+    fn test_parse_workspace_uri_variants() {
+        assert_eq!(
+            parse_workspace_uri("file:///home/user/my%20proj"),
+            PathBuf::from("/home/user/my proj")
+        );
+        assert_eq!(
+            parse_workspace_uri("file://localhost/home/user/proj"),
+            PathBuf::from("/home/user/proj")
+        );
+        assert_eq!(
+            parse_workspace_uri("file:///C:/Users/a%20b/proj"),
+            PathBuf::from("C:/Users/a b/proj")
+        );
+        assert_eq!(
+            parse_workspace_uri("file:///tmp/%E4%B8%AD%E6%96%87"),
+            PathBuf::from("/tmp/中文")
+        );
+        assert_eq!(
+            parse_workspace_uri("file://server/share/proj"),
+            PathBuf::from("//server/share/proj")
+        );
+    }
+
+    #[test]
+    fn test_negotiate_protocol_version() {
+        assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
+        assert_eq!(negotiate_protocol_version(Some("2099-01-01")), "2024-11-05");
+        assert_eq!(negotiate_protocol_version(None), "2024-11-05");
+    }
+
+    #[tokio::test]
+    async fn test_ping_returns_empty_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let sm = StateManager::new(dir.path().to_path_buf());
+        let server = McpServer::new(Arc::new(sm));
+        let result = server.dispatch("ping", None).await.unwrap();
+        assert_eq!(result, serde_json::json!({}));
+    }
+
+    #[tokio::test]
+    async fn test_initialize_and_list_tools_do_not_touch_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let sm = StateManager::new(dir.path().to_path_buf());
+        let server = McpServer::new(Arc::new(sm));
+
+        let resp = server
+            .handle_initialize(Some(serde_json::json!({
+                "protocolVersion": "2025-06-18",
+                "rootUri": file_uri_for(dir.path())
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp["protocolVersion"], "2025-06-18");
+        assert_eq!(
+            resp["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(resp["instructions"]
+            .as_str()
+            .unwrap_or("")
+            .contains("runtime_bootstrap"));
+
+        let _ = server.handle_tools_list().await.unwrap();
+        // A bare flush (e.g. shutdown before any tool call) must also be a no-op.
+        server.state_manager.flush_now().await.unwrap();
+
+        assert!(!dir.path().join("memory").exists());
+        assert!(!dir.path().join(".memguard").exists());
+    }
+
+    #[tokio::test]
+    async fn test_first_tool_call_bootstraps_and_reports_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let sm = StateManager::new(dir.path().to_path_buf());
+        let server = McpServer::new(Arc::new(sm));
+
+        server
+            .handle_initialize(Some(serde_json::json!({
+                "rootUri": file_uri_for(dir.path())
+            })))
+            .await
+            .unwrap();
+
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_bootstrap",
+                "arguments": {}
+            })))
+            .await
+            .unwrap();
+        let text = resp["content"][0]["text"].as_str().unwrap_or("{}");
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+
+        let project_root = server.state_manager.project_root.read().await.clone();
+        assert_eq!(
+            parsed["project_root"].as_str().unwrap_or(""),
+            display_path(&project_root)
+        );
+        let expected_root = dir.path().canonicalize().unwrap();
+        assert_eq!(project_root, expected_root);
+        assert!(dir.path().join("memory/context.md").exists());
+        assert!(dir.path().join(".memguard").exists());
+    }
+
+    #[tokio::test]
+    async fn test_ensure_rejects_unmarked_root_without_side_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let sm = StateManager::new(dir.path().to_path_buf());
+        let server = McpServer::new(Arc::new(sm));
+
+        let err = server.ensure_bootstrapped(None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Cannot determine project root"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(!dir.path().join("memory").exists());
+        assert!(!dir.path().join(".memguard").exists());
+    }
+
+    #[tokio::test]
+    async fn test_ensure_discovers_upward_project_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let sub = proj.join("src").join("app");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+
+        let sm = StateManager::new(sub.clone());
+        let server = McpServer::new(Arc::new(sm));
+
+        server.ensure_bootstrapped(None).await.unwrap();
+
+        let active_root = server.state_manager.project_root.read().await.clone();
+        assert_eq!(active_root, proj.canonicalize().unwrap());
+        assert!(proj.join("memory/context.md").exists());
+        assert!(!sub.join("memory").exists());
+        assert!(!sub.join(".memguard").exists());
+    }
+
+    #[tokio::test]
+    async fn test_commit_event_error_hints_match_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let sm = StateManager::new(dir.path().to_path_buf());
+        let server = McpServer::new(Arc::new(sm));
+
+        let resp = server
+            .tool_runtime_commit_event(serde_json::json!({
+                "event_type": "TaskCreated",
+                "payload": {}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(resp["isError"], true);
+        let text = resp["content"][0]["text"].as_str().unwrap_or("{}");
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            parsed["required_fields"],
+            serde_json::json!(["id", "description"])
+        );
+
+        let resp = server
+            .tool_runtime_commit_event(serde_json::json!({
+                "event_type": "AdrCommitted",
+                "payload": {}
+            }))
+            .await
+            .unwrap();
+        let text = resp["content"][0]["text"].as_str().unwrap_or("{}");
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            parsed["required_fields"],
+            serde_json::json!(["id", "title", "status", "context", "decision", "tags"])
+        );
     }
 }

@@ -12,8 +12,10 @@ use std::sync::Arc;
 /// Resolve the project root using a tiered strategy:
 ///
 /// 1. `MEMGUARD_PROJECT_ROOT` environment variable (explicit override)
-/// 2. `std::env::current_dir()` — OpenCode spawns MCP servers with CWD set
-///    to the project directory.  This is the default for global installs.
+/// 2. `std::env::current_dir()` — most MCP hosts spawn local servers with
+///    CWD set to the project directory.  If they do not, the MCP
+///    `initialize` workspace root or advisory resolution in `server.rs`
+///    corrects it on first tool use.
 /// 3. CLI positional argument (argv[1]) — **DEPRECATED**.  Kept for backward
 ///    compatibility with single-project deploys, but prints a warning because
 ///    it is easily misconfigured (users often put the exe directory as the arg).
@@ -37,21 +39,22 @@ fn resolve_project_root() -> PathBuf {
         return path;
     }
 
-    // Tier 2: CWD — OpenCode sets this to the project directory when spawning
-    // the MCP server.  This is the default and most reliable for global installs.
+    // Tier 2: CWD — hosts commonly spawn local MCP servers with the project
+    // directory as CWD.  Server-side validation/discovery handles hosts that
+    // use a different working directory.
     eprintln!(
         "[memguard] Using CWD as project root: {}",
         cwd.display()
     );
 
     // Tier 3 (DEPRECATED): CLI positional argument.
-    // If the user still has an arg in their opencode.json, warn them so they
+    // If the user still has a positional arg in their MCP host config, warn them so they
     // can remove it.  We do NOT return the arg path; CWD is authoritative.
     if let Some(arg) = std::env::args().nth(1) {
         let arg_path = PathBuf::from(&arg);
         eprintln!(
             "[memguard] WARNING: CLI arg '{}' is ignored for project root. \
-             CWD ({}) is used instead. Remove args from opencode.json for global install mode. \
+             CWD ({}) is used instead. Remove the positional arg from your MCP host config. \
              If you must override, use MEMGUARD_PROJECT_ROOT env.",
             arg_path.display(),
             cwd.display()

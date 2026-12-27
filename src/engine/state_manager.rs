@@ -36,6 +36,12 @@ pub struct StateManager {
     context_ok: Arc<AtomicBool>,
     decisions_ok: Arc<AtomicBool>,
     traps_ok: Arc<AtomicBool>,
+    /// Set to true once the manager has loaded (bootstrapped or switched to) a
+    /// project root.  `flush_now()` is a no-op while false so that merely
+    /// starting and stopping the MCP process (or flushing before the project
+    /// root is known) never creates `memory/` or `.memguard/` in the wrong
+    /// directory.
+    initialized: Arc<AtomicBool>,
     registry: ValidatorRegistry,
 }
 
@@ -199,6 +205,7 @@ impl StateManager {
             context_ok,
             decisions_ok,
             traps_ok,
+            initialized: Arc::new(AtomicBool::new(false)),
             registry,
         }
     }
@@ -284,6 +291,7 @@ impl StateManager {
             .await
             .context("Failed to create .memguard/ directory")?;
         self.write_cache().await?;
+        self.initialized.store(true, Ordering::Release);
 
         Ok(())
     }
@@ -354,6 +362,7 @@ impl StateManager {
 
         // ── Always write cache files ────────────────────────────────
         self.write_cache().await?;
+        self.initialized.store(true, Ordering::Release);
 
         Ok(())
     }
@@ -570,7 +579,14 @@ impl StateManager {
     }
 
     /// Manually trigger an immediate flush to disk (bypasses debounce).
+    ///
+    /// No-op until a project root has actually been loaded (`bootstrap` /
+    /// `switch_project`), so startup/shutdown flushes cannot create `memory/`
+    /// or `.memguard/` in an unresolved directory.
     pub async fn flush_now(&self) -> Result<()> {
+        if !self.initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let root = self.project_root.read().await.clone();
         flush_inner(
             &self.state,
