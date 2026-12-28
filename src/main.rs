@@ -11,17 +11,20 @@ use std::sync::Arc;
 
 /// Resolve the project root using a tiered strategy:
 ///
-/// 1. `MEMGUARD_PROJECT_ROOT` environment variable (explicit override)
+/// 1. `MEMGUARD_PROJECT_ROOT` environment variable (explicit override; must
+///    be non-empty after trimming whitespace)
 /// 2. `std::env::current_dir()` — most MCP hosts spawn local servers with
-///    CWD set to the project directory.  If they do not, the MCP
-///    `initialize` workspace root or advisory resolution in `server.rs`
-///    corrects it on first tool use.
+///    CWD set to the project directory.  If they do not, the authoritative
+///    target root is resolved on the first tool call from an explicit
+///    `project_root` argument, `MEMGUARD_PROJECT_ROOT`, the MCP
+///    `initialize` workspace root, startup markers, or upward discovery.
 /// 3. CLI positional argument (argv[1]) — **DEPRECATED**.  Kept for backward
 ///    compatibility with single-project deploys, but prints a warning because
 ///    it is easily misconfigured (users often put the exe directory as the arg).
 ///
-/// NOTE: No heuristic upward search.  The authoritative correction happens in
-/// `handle_initialize()` via the MCP `workspaceFolders` / `rootUri` handshake.
+/// NOTE: This startup root is only a seed.  On the first tool call the server
+/// re-resolves the target root following the priority order above and never
+/// writes into the user's home directory or a multi-repo umbrella directory.
 fn resolve_project_root() -> PathBuf {
     let cwd = std::env::current_dir().expect("Failed to get current directory");
 
@@ -30,13 +33,16 @@ fn resolve_project_root() -> PathBuf {
 
     // Tier 1: Environment variable (explicit user override, highest priority).
     if let Ok(env_root) = std::env::var("MEMGUARD_PROJECT_ROOT") {
-        let path = PathBuf::from(&env_root);
-        eprintln!(
-            "[memguard] Using MEMGUARD_PROJECT_ROOT env override: {} (CWD was: {})",
-            path.display(),
-            cwd.display()
-        );
-        return path;
+        let trimmed = env_root.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            eprintln!(
+                "[memguard] Using MEMGUARD_PROJECT_ROOT env override: {} (CWD was: {})",
+                path.display(),
+                cwd.display()
+            );
+            return path;
+        }
     }
 
     // Tier 2: CWD — hosts commonly spawn local MCP servers with the project

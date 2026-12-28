@@ -63,6 +63,9 @@ struct SessionState {
     /// Workspace root supplied by the MCP client via `workspaceFolders` /
     /// `rootUri` during `initialize`.
     workspace_root: Option<PathBuf>,
+    /// Umbrella directory detected when the resolved workspace is a
+    /// multi-repo workspace (no `.git` at root, child git repos beneath).
+    umbrella_root: Option<PathBuf>,
     /// True once the state manager has loaded a project root.
     bootstrapped: bool,
 }
@@ -88,10 +91,12 @@ impl McpServer {
             project_root
         );
 
-        // Bootstrap is deferred to `handle_initialize()` —the MCP client
-        // sends its workspace root in the initialize request, which is the
-        // authoritative project path.  Starting with CWD avoids heuristic
-        // guesswork that could find the wrong project.
+        // Project state is loaded lazily on the first `tools/call` (see
+        // `handle_tools_call`).  Waiting for that call lets the server resolve
+        // the target root from an explicit `project_root` argument,
+        // `MEMGUARD_PROJECT_ROOT`, the MCP initialize workspace root, the
+        // startup root, or upward discovery — never the home directory or a
+        // multi-repo umbrella directory.
         eprintln!("[memguard] Waiting for MCP initialize handshake...");
 
         // TODO(Robustness): Current stdio transport assumes strict JSON-Lines (newline delimited).
@@ -269,6 +274,7 @@ impl McpServer {
         {
             let mut session = self.session.lock().await;
             session.workspace_root = workspace_root.clone();
+            session.umbrella_root = None;
             session.bootstrapped = false;
         }
 
@@ -294,70 +300,113 @@ impl McpServer {
                 "name": "memguard-mcp",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "MemGuard project-memory MCP server. Load the memguard skill (SOP) and call runtime_bootstrap at session start; use runtime_query_memory before architectural decisions and runtime_commit_event after decisions, task changes, or traps. Never edit memory/*.md directly."
+            "instructions": "MemGuard project-memory MCP server. Load the memguard skill (SOP) and call runtime_bootstrap at session start; use runtime_query_memory before architectural decisions and runtime_commit_event after decisions, task changes, or traps. Never edit memory/*.md directly. In multi-repo umbrella workspaces (no .git at the workspace root), pass project_root with the absolute path of the target repository on every tool call. MemGuard stores project memory under memory/ and .memguard/ in the selected repository and coexists with your host's native memory features."
         }))
     }
 
     /// Resolve the project root and load state on first tool use.
     ///
-    /// Root precedence:
-    /// 1. explicit `project_root` argument on `runtime_bootstrap`
-    /// 2. workspace root supplied by the MCP client during `initialize`
-    /// 3. `MEMGUARD_PROJECT_ROOT` environment override
-    /// 4. startup root/cwd if it contains a project marker
-    /// 5. nearest ancestor of the startup root containing a project marker
+    /// Root precedence (v0.6.2):
+    /// 1. explicit `project_root` tool argument
+    /// 2. `MEMGUARD_PROJECT_ROOT` environment override (trimmed, non-empty)
+    /// 3. workspace root supplied by the MCP client during `initialize`
+    ///    (never the home directory; detected as multi-repo umbrella when it
+    ///    has no `.git` but contains child git repos)
+    /// 4. startup root if it contains a project marker or is an umbrella
+    ///    directory (never the home directory)
+    /// 5. nearest ancestor of the startup root containing a project marker,
+    ///    stopping before home and before any umbrella directory
     ///
-    /// If none of these yields a directory with a project marker, the call
-    /// fails instead of creating `memory/` in an unrelated directory.
+    /// In multi-repo umbrella mode nothing is written to disk; the session
+    /// records the umbrella root and requires an explicit `project_root` per
+    /// repository for mutating calls.
     async fn ensure_bootstrapped(
         &self,
         explicit_root: Option<PathBuf>,
     ) -> Result<(), McpError> {
-        let mut session = self.session.lock().await;
-        if session.bootstrapped {
-            return Ok(());
+        {
+            let session = self.session.lock().await;
+            if session.bootstrapped && explicit_root.is_none() {
+                return Ok(());
+            }
         }
 
+        let resolution = self.resolve_current_target(explicit_root).await?;
+        match resolution {
+            RootResolution::SingleProject(target) => {
+                self.ensure_target_loaded(target).await?;
+                Ok(())
+            }
+            RootResolution::MultiRepoUmbrella { umbrella_root, .. } => {
+                let mut session = self.session.lock().await;
+                session.umbrella_root = Some(umbrella_root);
+                // bootstrapped stays false: nothing was loaded or written.
+                Ok(())
+            }
+        }
+    }
+
+    /// Resolve the target root from the current session/startup context.
+    /// Returns either a single project root or a multi-repo umbrella.
+    async fn resolve_current_target(
+        &self,
+        explicit_root: Option<PathBuf>,
+    ) -> Result<RootResolution, McpError> {
         let current = self.state_manager.project_root.read().await.clone();
-        let env_override = std::env::var("MEMGUARD_PROJECT_ROOT")
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false);
-
-        let target = if let Some(root) = explicit_root {
-            canonical_dir(&root, "project_root argument")?
-        } else if let Some(root) = session.workspace_root.clone() {
-            canonical_dir(&root, "MCP workspace root")?
-        } else if env_override {
-            canonical_dir(&current, "MEMGUARD_PROJECT_ROOT")?
-        } else if !is_home_dir(&current) && has_project_marker(&current) {
-            canonical_dir(&current, "startup root")?
-        } else if let Some(found) = discover_project_root(&current) {
-            canonical_dir(&found, "discovered project root")?
-        } else {
-            return Err(McpError::Internal(format!(
-                "Cannot determine project root from '{}': no .git, memory/context.md, .memguard/, .kilo/kilo.jsonc or kilo.jsonc found (home directory is never treated as a project root). Set MEMGUARD_PROJECT_ROOT, pass project_root to runtime_bootstrap, or open the project folder in your IDE.",
-                current.display()
-            )));
+        let workspace_root = {
+            let session = self.session.lock().await;
+            session.workspace_root.clone()
         };
+        let env_override = std::env::var("MEMGUARD_PROJECT_ROOT").ok();
+        resolve_target_with_env(
+            explicit_root.as_deref(),
+            env_override.as_deref(),
+            workspace_root.as_deref(),
+            &current,
+            home_dir().as_deref(),
+        )
+    }
 
-        eprintln!(
-            "[memguard] Resolving project root: {} (startup root was {})",
-            target.display(),
-            current.display()
-        );
+    /// Load the target repository exactly once.
+    ///
+    /// - `!bootstrapped && target == current` → `bootstrap()`
+    /// - `target != current` (bootstrapped or not) → `switch_project(target)`
+    /// - `bootstrapped && target == current` → no-op
+    ///
+    /// On success marks the session bootstrapped.
+    async fn ensure_target_loaded(&self, target: PathBuf) -> Result<(), McpError> {
+        let mut session = self.session.lock().await;
+        let current = self.state_manager.project_root.read().await.clone();
 
-        let result = if target != current {
-            self.state_manager.switch_project(target.clone()).await
-        } else {
-            self.state_manager.bootstrap().await
-        };
-        result.map_err(|e| {
-            McpError::Internal(format!(
-                "Failed to initialize project root '{}': {}",
-                target.display(),
-                e
-            ))
-        })?;
+        if target != current {
+            eprintln!(
+                "[memguard] Switching project root: {} -> {}",
+                display_path(&current),
+                display_path(&target)
+            );
+            self.state_manager
+                .switch_project(target.clone())
+                .await
+                .map_err(|e| {
+                    McpError::Internal(format!(
+                        "Failed to initialize project root '{}': {}",
+                        display_path(&target),
+                        e
+                    ))
+                })?;
+        } else if !session.bootstrapped {
+            eprintln!(
+                "[memguard] Bootstrapping project root: {}",
+                display_path(&target)
+            );
+            self.state_manager.bootstrap().await.map_err(|e| {
+                McpError::Internal(format!(
+                    "Failed to initialize project root '{}': {}",
+                    display_path(&target),
+                    e
+                ))
+            })?;
+        }
 
         session.bootstrapped = true;
         Ok(())
@@ -375,7 +424,12 @@ impl McpServer {
                         "properties": {
                             "project_root": {
                                 "type": "string",
-                                "description": "Optional absolute path to the project root directory. If provided, memguard will switch to this project's memory context."
+                                "description": "Optional absolute path to the project root directory. In a multi-repo umbrella workspace, pass the absolute path of the target repository to avoid writing into sibling repos or the umbrella folder."
+                            },
+                            "create_if_missing": {
+                                "type": "boolean",
+                                "default": true,
+                                "description": "When false, only inspect an already-initialized repository memory/ without creating directories or files (read-only greenfield check)."
                             }
                         }
                     }
@@ -394,6 +448,10 @@ impl McpServer {
                             "payload": {
                                 "type": "object",
                                 "description": "Event payload matching the event_type schema"
+                            },
+                            "project_root": {
+                                "type": "string",
+                                "description": "Optional absolute path to the target repository root. Required in a multi-repo umbrella workspace; prevents writing to the wrong repository."
                             }
                         },
                         "required": ["event_type", "payload"]
@@ -418,6 +476,10 @@ impl McpServer {
                                 "type": "boolean",
                                 "default": false,
                                 "description": "Include superseded/deprecated/rejected ADRs in search results"
+                            },
+                            "project_root": {
+                                "type": "string",
+                                "description": "Optional absolute path to the target repository root. Read-only: when the repo has no memory/ yet, returns an empty result set without creating any files."
                             }
                         },
                         "required": ["query_intent"]
@@ -432,6 +494,10 @@ impl McpServer {
                             "task_id": {
                                 "type": "string",
                                 "description": "Task ID to look up, e.g. TASK-011"
+                            },
+                            "project_root": {
+                                "type": "string",
+                                "description": "Optional absolute path to the target repository root. Read-only: when the repo has no memory/ yet, returns found=false without creating any files."
                             }
                         },
                         "required": ["task_id"]
@@ -468,17 +534,74 @@ impl McpServer {
             )));
         }
 
-        // A `runtime_bootstrap` call may carry an explicit project_root to
-        // correct a bad default root; honor it during lazy bootstrap too.
-        let explicit_root = if tool_name == "runtime_bootstrap" {
-            arguments
-                .get("project_root")
-                .and_then(|v| v.as_str())
-                .map(PathBuf::from)
+        // All four tools accept an optional `project_root` so a single server
+        // process can serve multiple repositories inside an umbrella workspace.
+        let explicit_root: Option<PathBuf> = arguments
+            .get("project_root")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        let current_root = self.state_manager.project_root.read().await.clone();
+        let is_bootstrapped = self.session.lock().await.bootstrapped;
+
+        let target: PathBuf;
+        if is_bootstrapped {
+            // Already loaded: only an explicit root (or the active root)
+            // applies.  Re-resolving workspace/env here would defeat switching.
+            target = if let Some(root) = explicit_root.as_deref() {
+                canonical_dir(root, "project_root argument")?
+            } else {
+                current_root.clone()
+            };
         } else {
-            None
-        };
-        self.ensure_bootstrapped(explicit_root).await?;
+            let resolution =
+                self.resolve_current_target(explicit_root.clone()).await?;
+            match resolution {
+                RootResolution::SingleProject(p) => target = p,
+                RootResolution::MultiRepoUmbrella {
+                    umbrella_root,
+                    repos,
+                } => {
+                    {
+                        let mut session = self.session.lock().await;
+                        session.umbrella_root = Some(umbrella_root.clone());
+                        // bootstrapped stays false — no disk writes yet.
+                    }
+                    return Self::multi_repo_umbrella_response(
+                        tool_name,
+                        &umbrella_root,
+                        &repos,
+                    );
+                }
+            }
+        }
+
+        // Read-only greenfield protection: do not create memory/ or .memguard/
+        // for read-only calls against a repository that has not been
+        // initialized yet.
+        let memory_exists = target.join("memory").exists();
+        let create_if_missing_false = arguments
+            .get("create_if_missing")
+            .and_then(|v| v.as_bool())
+            == Some(false);
+        let read_only_call = matches!(
+            tool_name,
+            "runtime_query_memory" | "runtime_task_lookup"
+        ) || (tool_name == "runtime_bootstrap" && create_if_missing_false);
+
+        if read_only_call
+            && !memory_exists
+            && (!is_bootstrapped || target != current_root)
+        {
+            return self
+                .greenfield_readonly_response(tool_name, &target, &arguments)
+                .await;
+        }
+
+        // Single load/switch point — eliminates the double `switch_project`.
+        self.ensure_target_loaded(target).await?;
 
         match tool_name {
             "runtime_bootstrap" => self.tool_runtime_bootstrap(arguments).await,
@@ -498,6 +621,113 @@ impl McpServer {
         }
     }
 
+    /// Response for umbrella directories when no explicit `project_root` was
+    /// supplied.  Never creates directories or files.
+    fn multi_repo_umbrella_response(
+        tool_name: &str,
+        umbrella_root: &Path,
+        repos: &[DiscoveredRepo],
+    ) -> Result<Value, McpError> {
+        if tool_name == "runtime_bootstrap" {
+            let payload = serde_json::json!({
+                "workspace_mode": "multi_repo",
+                "umbrella_root": display_path(umbrella_root),
+                "active_project_root": null,
+                "discovered_repos": repos,
+                "memguard_version": env!("CARGO_PKG_VERSION"),
+                "schema_version": "1",
+                "guidance": "Multi-repo umbrella directory detected (no .git at root). Never store memory in the umbrella folder. Call runtime_bootstrap({\"project_root\": \"<repo_path>\"}) for each repository relevant to the current task."
+            });
+            Ok(serde_json::json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                }]
+            }))
+        } else {
+            let payload = serde_json::json!({
+                "error": "multi_repo_target_required",
+                "workspace_mode": "multi_repo",
+                "umbrella_root": display_path(umbrella_root),
+                "discovered_repos": repos,
+                "hint": "Multi-repo umbrella workspace: pass project_root with the absolute path of the target repository (see discovered_repos[].path). Never target the umbrella folder directly."
+            });
+            Ok(serde_json::json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                }],
+                "isError": true
+            }))
+        }
+    }
+
+    /// Read-only response for an uninitialized repository: returns an empty
+    /// result without calling bootstrap/switch_project (no disk writes).
+    async fn greenfield_readonly_response(
+        &self,
+        tool_name: &str,
+        target: &Path,
+        arguments: &Value,
+    ) -> Result<Value, McpError> {
+        let workspace_mode = if self.session.lock().await.umbrella_root.is_some() {
+            "multi_repo"
+        } else {
+            "single_repo"
+        };
+
+        let payload = match tool_name {
+            "runtime_bootstrap" => serde_json::json!({
+                "memory_initialized": false,
+                "project_root": display_path(target),
+                "workspace_mode": workspace_mode,
+                "adr_count": 0,
+                "trap_count": 0,
+                "active_tasks": [],
+                "memguard_version": env!("CARGO_PKG_VERSION"),
+                "schema_version": "1"
+            }),
+            "runtime_query_memory" => {
+                let query = arguments["query_intent"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        McpError::InvalidParams("Missing query_intent".into())
+                    })?
+                    .to_lowercase();
+                serde_json::json!({
+                    "query": query,
+                    "results": [],
+                    "total": 0,
+                    "memory_initialized": false,
+                    "project_root": display_path(target),
+                })
+            }
+            "runtime_task_lookup" => {
+                let task_id = arguments["task_id"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        McpError::InvalidParams("Missing task_id".into())
+                    })?
+                    .to_string();
+                serde_json::json!({
+                    "found": false,
+                    "id": task_id,
+                    "message": "Memory not initialized for this repository yet",
+                    "memory_initialized": false,
+                    "project_root": display_path(target),
+                })
+            }
+            _ => unreachable!("read-only greenfield guard only covers read tools"),
+        };
+
+        Ok(serde_json::json!({
+            "content": [{
+                "type": "text",
+                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+            }]
+        }))
+    }
+
     // ── Tool Implementations ──────────────────────────────────────────
 
     /// runtime_bootstrap: return compressed runtime summary.
@@ -509,32 +739,42 @@ impl McpServer {
         &self,
         args: Value,
     ) -> Result<Value, McpError> {
-        // Optional project switch.
+        // Optional project switch.  Only switch when the requested root
+        // differs from the active root: `handle_tools_call` has already
+        // loaded/switched to the resolved target, avoiding a double switch.
         if let Some(root_str) = args.get("project_root").and_then(|v| v.as_str()) {
-            let new_root = PathBuf::from(root_str)
-                .canonicalize()
-                .map_err(|e| {
-                    McpError::InvalidParams(format!(
-                        "Invalid project_root path '{}': {}",
-                        root_str, e
-                    ))
-                })?;
-            eprintln!(
-                "[memguard] runtime_bootstrap switching to project: {}",
-                new_root.display()
-            );
-            self.state_manager
-                .switch_project(new_root)
-                .await
-                .map_err(|e| {
-                    McpError::Internal(format!(
-                        "Project switch failed: {}",
-                        e
-                    ))
-                })?;
+            let trimmed = root_str.trim();
+            if !trimmed.is_empty() {
+                let new_root =
+                    canonical_dir(Path::new(trimmed), "project_root argument")?;
+                let current_root =
+                    self.state_manager.project_root.read().await.clone();
+                if new_root != current_root {
+                    eprintln!(
+                        "[memguard] runtime_bootstrap switching to project: {}",
+                        display_path(&new_root)
+                    );
+                    self.state_manager
+                        .switch_project(new_root)
+                        .await
+                        .map_err(|e| {
+                            McpError::Internal(format!(
+                                "Project switch failed: {}",
+                                e
+                            ))
+                        })?;
+                }
+            }
         }
 
         let project_root = self.state_manager.project_root.read().await.clone();
+        let (workspace_mode, umbrella_root) = {
+            let session = self.session.lock().await;
+            match &session.umbrella_root {
+                Some(u) => ("multi_repo", Some(display_path(u))),
+                None => ("single_repo", None),
+            }
+        };
 
         let state = self.state_manager.state.read().await;
         let decisions = self.state_manager.decisions.read().await;
@@ -577,21 +817,27 @@ impl McpServer {
         // This prevents the bootstrap output from biasing toward
         // task-management over architectural continuity.
         let health = self.state_manager.memory_health().await;
+        let mut summary = serde_json::json!({
+            "current_phase": state.current_phase,
+            "constraints": state.constraints,
+            "latest_adr": latest_adr,
+            "adr_count": adr_count,
+            "trap_count": trap_count,
+            "memory_health": health,
+            "active_tasks": tasks,
+            "project_root": display_path(&project_root),
+            "memory_initialized": true,
+            "workspace_mode": workspace_mode,
+            "memguard_version": env!("CARGO_PKG_VERSION"),
+            "schema_version": "1",
+        });
+        if let Some(u) = umbrella_root {
+            summary["umbrella_root"] = Value::String(u);
+        }
         Ok(serde_json::json!({
             "content": [{
                 "type": "text",
-                "text": serde_json::to_string_pretty(&serde_json::json!({
-                    "current_phase": state.current_phase,
-                    "constraints": state.constraints,
-                    "latest_adr": latest_adr,
-                    "adr_count": adr_count,
-                    "trap_count": trap_count,
-                    "memory_health": health,
-                    "active_tasks": tasks,
-                    "project_root": display_path(&project_root),
-                    "memguard_version": env!("CARGO_PKG_VERSION"),
-                    "schema_version": "1",
-                })).unwrap_or_default()
+                "text": serde_json::to_string_pretty(&summary).unwrap_or_default()
             }]
         }))
     }
@@ -676,12 +922,19 @@ impl McpServer {
         };
 
         match self.state_manager.apply_event(event).await {
-            Ok(()) => Ok(serde_json::json!({
-                "content": [{
-                    "type": "text",
-                    "text": "Event successfully committed to runtime state."
-                }]
-            })),
+            Ok(()) => {
+                let active_root =
+                    self.state_manager.project_root.read().await.clone();
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "Event successfully committed to runtime state (project_root: {}).",
+                            display_path(&active_root)
+                        )
+                    }]
+                }))
+            }
             Err(ref e) if e.to_string().starts_with("[CONFLICT]") => {
                 let conflict_json = if let Some(adr_err) = e.downcast_ref::<AdrError>() {
                     match adr_err {
@@ -762,6 +1015,7 @@ impl McpServer {
             })
             .collect();
 
+        let active_root = self.state_manager.project_root.read().await.clone();
         Ok(serde_json::json!({
             "content": [{
                 "type": "text",
@@ -769,6 +1023,8 @@ impl McpServer {
                     "query": query,
                     "results": items,
                     "total": items.len(),
+                    "project_root": display_path(&active_root),
+                    "memory_initialized": true,
                 })).unwrap_or_default()
             }]
         }))
@@ -784,6 +1040,7 @@ impl McpServer {
             .ok_or_else(|| McpError::InvalidParams("Missing task_id".into()))?
             .to_string();
 
+        let active_root = self.state_manager.project_root.read().await.clone();
         let index = self.state_manager.task_index.read().await;
         let result = if let Some(entry) = index.get(&task_id) {
             serde_json::json!({
@@ -794,12 +1051,16 @@ impl McpServer {
                 "location": format!("{:?}", entry.location),
                 "archived_date": entry.archived_date,
                 "superseded_by": entry.superseded_by,
+                "project_root": display_path(&active_root),
+                "memory_initialized": true,
             })
         } else {
             serde_json::json!({
                 "found": false,
                 "id": task_id,
                 "message": "Task has never been created",
+                "project_root": display_path(&active_root),
+                "memory_initialized": true,
             })
         };
 
@@ -904,10 +1165,12 @@ fn parse_event(event_type: &str, payload: &Value) -> Result<RuntimeEvent, McpErr
 // ── Workspace root / protocol helpers ─────────────────────────────────────
 
 /// MCP protocol versions this server can speak.  The client's requested
-/// version is echoed when supported; otherwise we fall back to the oldest
-/// (most widely supported) version.
+/// version is echoed when supported; otherwise we fall back to the latest
+/// version supported by the server (per MCP version negotiation rules).
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
-    &["2024-11-05", "2025-03-26", "2025-06-18"];
+    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
+const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 
 fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     match requested {
@@ -916,9 +1179,9 @@ fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
                 .iter()
                 .find(|s| **s == v)
                 .copied()
-                .unwrap_or("2024-11-05")
+                .unwrap_or(LATEST_PROTOCOL_VERSION)
         }
-        _ => "2024-11-05",
+        _ => LATEST_PROTOCOL_VERSION,
     }
 }
 
@@ -1052,13 +1315,182 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn is_home_dir(dir: &Path) -> bool {
-    let Some(home) = home_dir() else {
+/// A child git repository found inside a multi-repo umbrella directory.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct DiscoveredRepo {
+    name: String,
+    path: String,
+    has_memory: bool,
+    has_knowledge: bool,
+}
+
+const IGNORED_CHILD_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "__pycache__",
+    "venv",
+];
+
+/// Scan the direct children (depth 1) of `dir` for git repositories.
+/// Hidden entries (`.`-prefixed) and common build directories are skipped.
+/// `child/.git` may be either a directory (normal repo) or a file
+/// (worktree / submodule).
+fn discover_child_git_repos(dir: &Path) -> Vec<DiscoveredRepo> {
+    let mut repos = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return repos;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if !child.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if IGNORED_CHILD_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        if !child.join(".git").exists() {
+            continue;
+        }
+        let canon = child.canonicalize().unwrap_or(child);
+        let has_memory = canon.join("memory/context.md").exists()
+            || canon.join("memory/decisions.md").exists();
+        let has_knowledge = canon.join("knowledge").is_dir();
+        repos.push(DiscoveredRepo {
+            name,
+            path: display_path(&canon),
+            has_memory,
+            has_knowledge,
+        });
+    }
+    repos.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    repos
+}
+
+/// True when `dir` has no `.git` itself but contains child git repos.
+fn is_umbrella_dir(dir: &Path) -> bool {
+    !dir.join(".git").exists() && !discover_child_git_repos(dir).is_empty()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RootResolution {
+    SingleProject(PathBuf),
+    MultiRepoUmbrella {
+        umbrella_root: PathBuf,
+        repos: Vec<DiscoveredRepo>,
+    },
+}
+
+/// Pure root resolution helper (no process-env reads) so unit tests can
+/// exercise precedence without mutating or racing on the environment.
+///
+/// Order:
+/// 1. explicit `project_root`
+/// 2. `MEMGUARD_PROJECT_ROOT` (trimmed, non-empty)
+/// 3. MCP workspace root (skip `$HOME`; umbrella detection)
+/// 4. startup root (skip `$HOME`; umbrella detection; project markers)
+/// 5. upward discovery (stops before `$HOME` and umbrella directories)
+fn resolve_target_with_env(
+    explicit_root: Option<&Path>,
+    env_override: Option<&str>,
+    workspace_root: Option<&Path>,
+    current: &Path,
+    home: Option<&Path>,
+) -> Result<RootResolution, McpError> {
+    // 1) Explicit project_root tool argument.
+    if let Some(root) = explicit_root {
+        return Ok(RootResolution::SingleProject(canonical_dir(
+            root,
+            "project_root argument",
+        )?));
+    }
+
+    // 2) MEMGUARD_PROJECT_ROOT environment override.
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(RootResolution::SingleProject(canonical_dir(
+                Path::new(trimmed),
+                "MEMGUARD_PROJECT_ROOT",
+            )?));
+        }
+    }
+
+    // 3) MCP initialize workspace root.
+    if let Some(root) = workspace_root {
+        if is_home_dir_with(root, home) {
+            eprintln!(
+                "[memguard] WARNING: ignoring MCP workspace root because it is the home directory: {}",
+                root.display()
+            );
+        } else {
+            let canon = canonical_dir(root, "MCP workspace root")?;
+            if is_umbrella_dir(&canon) {
+                let repos = discover_child_git_repos(&canon);
+                return Ok(RootResolution::MultiRepoUmbrella {
+                    umbrella_root: canon,
+                    repos,
+                });
+            }
+            return Ok(RootResolution::SingleProject(canon));
+        }
+    }
+
+    // 4) Startup root (initial CWD / project_root passed to StateManager).
+    if !is_home_dir_with(current, home) {
+        if is_umbrella_dir(current) {
+            let canon = canonical_dir(current, "startup root")?;
+            let repos = discover_child_git_repos(&canon);
+            return Ok(RootResolution::MultiRepoUmbrella {
+                umbrella_root: canon,
+                repos,
+            });
+        }
+        if has_project_marker(current) {
+            return Ok(RootResolution::SingleProject(canonical_dir(
+                current,
+                "startup root",
+            )?));
+        }
+    }
+
+    // 5) Upward discovery from the startup root.
+    if let Some(found) = discover_project_root_with(current, home) {
+        return Ok(RootResolution::SingleProject(canonical_dir(
+            &found,
+            "discovered project root",
+        )?));
+    }
+
+    // 6) Refuse rather than writing into an unknown directory.
+    Err(McpError::Internal(format!(
+        "Cannot determine project root from '{}': no .git, memory/context.md, .memguard/, .kilo/kilo.jsonc or kilo.jsonc found (home directory is never treated as a project root; multi-repo umbrella directories require an explicit project_root). Set MEMGUARD_PROJECT_ROOT, pass project_root to the tool call, or open a project folder in your IDE.",
+        current.display()
+    )))
+}
+
+fn is_home_dir_with(dir: &Path, home: Option<&Path>) -> bool {
+    let Some(home) = home else {
         return false;
     };
-    let home = home.canonicalize().unwrap_or(home);
+    let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     dir == home
+}
+
+#[allow(dead_code)]
+fn is_home_dir(dir: &Path) -> bool {
+    is_home_dir_with(dir, home_dir().as_deref())
 }
 
 /// Walk upward from `start` to find the nearest directory containing a
@@ -1066,8 +1498,16 @@ fn is_home_dir(dir: &Path) -> bool {
 /// the filesystem root) are never candidates: a stray `~/memory` from an old
 /// experiment must not turn global MCP hosts (whose CWD is often `$HOME`)
 /// into bogus project roots.
-fn discover_project_root(start: &Path) -> Option<PathBuf> {
-    let home = home_dir().and_then(|h| h.canonicalize().ok());
+///
+/// The walk also stops immediately at a multi-repo umbrella directory (no
+/// `.git` at that level, child git repos beneath) so a new un-initialized
+/// subdirectory cannot attach to stale `.memguard/` / `memory/` files in the
+/// umbrella parent.
+fn discover_project_root_with(
+    start: &Path,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let home = home.map(|h| h.canonicalize().unwrap_or_else(|_| h.to_path_buf()));
     let start_canon = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
 
     for dir in start_canon.ancestors() {
@@ -1080,11 +1520,19 @@ fn discover_project_root(start: &Path) -> Option<PathBuf> {
                 break; // stop before home (or any ancestor of home)
             }
         }
-        if has_project_marker(dir) {
+        if is_umbrella_dir(&dir_canon) {
+            break; // never attach to umbrella parent memory
+        }
+        if has_project_marker(&dir_canon) {
             return Some(dir_canon);
         }
     }
     None
+}
+
+#[allow(dead_code)]
+fn discover_project_root(start: &Path) -> Option<PathBuf> {
+    discover_project_root_with(start, home_dir().as_deref())
 }
 
 // ── Error Type ────────────────────────────────────────────────────────────
@@ -1506,10 +1954,12 @@ mod tests {
 
     #[test]
     fn test_negotiate_protocol_version() {
-        assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
         assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
-        assert_eq!(negotiate_protocol_version(Some("2099-01-01")), "2024-11-05");
-        assert_eq!(negotiate_protocol_version(None), "2024-11-05");
+        assert_eq!(negotiate_protocol_version(Some("2025-03-26")), "2025-03-26");
+        assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate_protocol_version(Some("2025-11-25")), "2025-11-25");
+        assert_eq!(negotiate_protocol_version(Some("2099-01-01")), "2025-11-25");
+        assert_eq!(negotiate_protocol_version(None), "2025-11-25");
     }
 
     #[tokio::test]
@@ -1655,6 +2105,527 @@ mod tests {
         assert_eq!(
             parsed["required_fields"],
             serde_json::json!(["id", "title", "status", "context", "decision", "tags"])
+        );
+    }
+
+    // ── v0.6.2: root resolution + multi-repo umbrella tests ─────────────
+
+    fn parse_tool_json(resp: &serde_json::Value) -> serde_json::Value {
+        let text = resp["content"][0]["text"].as_str().unwrap_or("{}");
+        serde_json::from_str(text).unwrap_or_default()
+    }
+
+    struct UmbrellaFixture {
+        _tmp: tempfile::TempDir,
+        umbrella: PathBuf,
+        repo_a: PathBuf,
+        repo_b: PathBuf,
+    }
+
+    fn make_umbrella_fixture() -> UmbrellaFixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let umbrella = tmp.path().join("work");
+        let repo_a = umbrella.join("repo_a");
+        let repo_b = umbrella.join("repo_b");
+
+        std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+        std::fs::create_dir_all(repo_a.join("memory")).unwrap();
+        std::fs::write(
+            repo_a.join("memory/context.md"),
+            "# Current Phase\n\n# Active Tasks\n\n# Constraints\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo_a.join("knowledge")).unwrap();
+
+        std::fs::create_dir_all(repo_b.join(".git")).unwrap();
+
+        // Decoys that discovery must ignore.
+        std::fs::create_dir_all(umbrella.join(".hidden_repo/.git")).unwrap();
+        std::fs::create_dir_all(umbrella.join("node_modules/pkg/.git")).unwrap();
+        std::fs::create_dir_all(umbrella.join("target/debug/.git")).unwrap();
+
+        UmbrellaFixture {
+            _tmp: tmp,
+            umbrella,
+            repo_a,
+            repo_b,
+        }
+    }
+
+    async fn umbrella_server(f: &UmbrellaFixture) -> McpServer {
+        let sm = Arc::new(StateManager::new(f.umbrella.clone()));
+        let server = McpServer::new(sm);
+        server
+            .handle_initialize(Some(serde_json::json!({
+                "protocolVersion": "2025-11-25",
+                "rootUri": file_uri_for(&f.umbrella)
+            })))
+            .await
+            .unwrap();
+        server
+    }
+
+    #[test]
+    fn test_resolution_env_override_beats_workspace_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env_dir = tmp.path().join("env_proj");
+        let ws_dir = tmp.path().join("ws_proj");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let raw_env = format!("  {}  ", env_dir.display());
+        let resolution = resolve_target_with_env(
+            None,
+            Some(&raw_env),
+            Some(&ws_dir),
+            tmp.path(),
+            None,
+        )
+        .unwrap();
+        match resolution {
+            RootResolution::SingleProject(p) => {
+                assert_eq!(p, env_dir.canonicalize().unwrap());
+            }
+            other => panic!("expected SingleProject, got {:?}", other),
+        }
+
+        // Whitespace-only env override is ignored → workspace root wins.
+        let resolution = resolve_target_with_env(
+            None,
+            Some("   "),
+            Some(&ws_dir),
+            tmp.path(),
+            None,
+        )
+        .unwrap();
+        match resolution {
+            RootResolution::SingleProject(p) => {
+                assert_eq!(p, ws_dir.canonicalize().unwrap());
+            }
+            other => panic!("expected SingleProject, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_resolution_explicit_root_beats_env_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let explicit = tmp.path().join("explicit");
+        let env_dir = tmp.path().join("env_proj");
+        std::fs::create_dir_all(&explicit).unwrap();
+        std::fs::create_dir_all(&env_dir).unwrap();
+
+        let resolution = resolve_target_with_env(
+            Some(&explicit),
+            Some(env_dir.to_string_lossy().as_ref()),
+            None,
+            tmp.path(),
+            None,
+        )
+        .unwrap();
+        match resolution {
+            RootResolution::SingleProject(p) => {
+                assert_eq!(p, explicit.canonicalize().unwrap());
+            }
+            other => panic!("expected SingleProject, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_home_directory_guard_for_cwd_and_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        assert!(is_home_dir_with(&home, Some(&home)));
+        assert!(resolve_target_with_env(
+            None,
+            None,
+            Some(&home),
+            &home,
+            Some(&home)
+        )
+        .is_err());
+        assert!(!home.join("memory").exists());
+        assert!(!home.join(".memguard").exists());
+
+        // Workspace = $HOME must be ignored; startup CWD with marker wins.
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        let resolution = resolve_target_with_env(
+            None,
+            None,
+            Some(&home),
+            &proj,
+            Some(&home),
+        )
+        .unwrap();
+        match resolution {
+            RootResolution::SingleProject(p) => {
+                assert_eq!(p, proj.canonicalize().unwrap());
+            }
+            other => panic!("expected SingleProject, got {:?}", other),
+        }
+
+        // CWD = $HOME must be skipped; valid workspace root wins.
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let resolution = resolve_target_with_env(
+            None,
+            None,
+            Some(&ws),
+            &home,
+            Some(&home),
+        )
+        .unwrap();
+        match resolution {
+            RootResolution::SingleProject(p) => {
+                assert_eq!(p, ws.canonicalize().unwrap());
+            }
+            other => panic!("expected SingleProject, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_multi_repo_umbrella_no_writes_and_targeted_bootstrap() {
+        let f = make_umbrella_fixture();
+        let server = umbrella_server(&f).await;
+        let umbrella_canon = f.umbrella.canonicalize().unwrap();
+        let repo_a_canon = f.repo_a.canonicalize().unwrap();
+        let repo_b_canon = f.repo_b.canonicalize().unwrap();
+
+        // 1) runtime_bootstrap({}) → multi_repo summary, zero disk writes.
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_bootstrap",
+                "arguments": {}
+            })))
+            .await
+            .unwrap();
+        assert!(
+            resp.get("isError").is_none(),
+            "umbrella bootstrap must not be an error: {:?}",
+            resp
+        );
+        let parsed = parse_tool_json(&resp);
+        assert_eq!(parsed["workspace_mode"], "multi_repo");
+        assert_eq!(
+            parsed["umbrella_root"].as_str().unwrap_or(""),
+            display_path(&umbrella_canon)
+        );
+        assert!(parsed["active_project_root"].is_null());
+        let repos = parsed["discovered_repos"].as_array().unwrap();
+        let names: Vec<&str> = repos
+            .iter()
+            .map(|r| r["name"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(names, vec!["repo_a", "repo_b"]);
+        assert_eq!(repos[0]["has_memory"], true);
+        assert_eq!(repos[0]["has_knowledge"], true);
+        assert_eq!(repos[1]["has_memory"], false);
+        assert_eq!(repos[1]["has_knowledge"], false);
+        assert!(!f.umbrella.join("memory").exists());
+        assert!(!f.umbrella.join(".memguard").exists());
+        assert!(!f.repo_a.join(".memguard").exists());
+        assert!(!f.repo_b.join("memory").exists());
+        assert!(!f.repo_b.join(".memguard").exists());
+        assert!(!server.session.lock().await.bootstrapped);
+
+        // 2) runtime_commit_event without project_root → structured error, no writes.
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_commit_event",
+                "arguments": {
+                    "event_type": "TaskCreated",
+                    "payload": {"id": "TASK-001", "description": "should not write"}
+                }
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp["isError"], true);
+        let parsed = parse_tool_json(&resp);
+        assert_eq!(parsed["error"], "multi_repo_target_required");
+        assert_eq!(parsed["workspace_mode"], "multi_repo");
+        assert_eq!(
+            parsed["umbrella_root"].as_str().unwrap_or(""),
+            display_path(&umbrella_canon)
+        );
+        assert!(parsed["discovered_repos"].as_array().is_some());
+        assert!(parsed["hint"].is_string());
+        assert!(!f.umbrella.join("memory").exists());
+        assert!(!f.umbrella.join(".memguard").exists());
+        assert!(!f.repo_a.join(".memguard").exists());
+        assert!(!f.repo_b.join("memory").exists());
+
+        // 3) runtime_bootstrap({"project_root": repo_a}) initializes only repo_a.
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_bootstrap",
+                "arguments": {"project_root": f.repo_a.display().to_string()}
+            })))
+            .await
+            .unwrap();
+        assert!(resp.get("isError").is_none(), "{:?}", resp);
+        let parsed = parse_tool_json(&resp);
+        assert_eq!(parsed["memory_initialized"], true);
+        assert_eq!(parsed["workspace_mode"], "multi_repo");
+        assert_eq!(
+            parsed["project_root"].as_str().unwrap_or(""),
+            display_path(&repo_a_canon)
+        );
+        assert!(f.repo_a.join(".memguard").exists());
+        assert!(!f.repo_b.join("memory").exists());
+        assert!(!f.repo_b.join(".memguard").exists());
+        assert!(!f.umbrella.join("memory").exists());
+
+        // 4) runtime_query_memory on uninitialized repo_b → memory_initialized=false, no writes.
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_query_memory",
+                "arguments": {
+                    "project_root": f.repo_b.display().to_string(),
+                    "query_intent": "database"
+                }
+            })))
+            .await
+            .unwrap();
+        assert!(resp.get("isError").is_none(), "{:?}", resp);
+        let parsed = parse_tool_json(&resp);
+        assert_eq!(parsed["memory_initialized"], false);
+        assert_eq!(parsed["total"], 0);
+        assert_eq!(parsed["results"], serde_json::json!([]));
+        assert_eq!(
+            parsed["project_root"].as_str().unwrap_or(""),
+            display_path(&repo_b_canon)
+        );
+        assert!(!f.repo_b.join("memory").exists());
+        assert!(!f.repo_b.join(".memguard").exists());
+
+        // 5) runtime_task_lookup on uninitialized repo_b → no writes.
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_task_lookup",
+                "arguments": {
+                    "project_root": f.repo_b.display().to_string(),
+                    "task_id": "TASK-001"
+                }
+            })))
+            .await
+            .unwrap();
+        assert!(resp.get("isError").is_none(), "{:?}", resp);
+        let parsed = parse_tool_json(&resp);
+        assert_eq!(parsed["found"], false);
+        assert_eq!(parsed["memory_initialized"], false);
+        assert_eq!(
+            parsed["message"],
+            "Memory not initialized for this repository yet"
+        );
+        assert_eq!(
+            parsed["project_root"].as_str().unwrap_or(""),
+            display_path(&repo_b_canon)
+        );
+        assert!(!f.repo_b.join("memory").exists());
+        assert!(!f.repo_b.join(".memguard").exists());
+
+        // 6) runtime_bootstrap(create_if_missing=false) on uninitialized repo_b → empty summary, no writes.
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_bootstrap",
+                "arguments": {
+                    "project_root": f.repo_b.display().to_string(),
+                    "create_if_missing": false
+                }
+            })))
+            .await
+            .unwrap();
+        assert!(resp.get("isError").is_none(), "{:?}", resp);
+        let parsed = parse_tool_json(&resp);
+        assert_eq!(parsed["memory_initialized"], false);
+        assert_eq!(parsed["adr_count"], 0);
+        assert_eq!(parsed["trap_count"], 0);
+        assert_eq!(parsed["active_tasks"], serde_json::json!([]));
+        assert_eq!(
+            parsed["project_root"].as_str().unwrap_or(""),
+            display_path(&repo_b_canon)
+        );
+        assert!(!f.repo_b.join("memory").exists());
+        assert!(!f.repo_b.join(".memguard").exists());
+
+        // Active root stayed repo_a throughout read-only repo_b checks.
+        assert_eq!(
+            *server.state_manager.project_root.read().await,
+            repo_a_canon
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upward_discovery_stops_at_umbrella_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let umbrella = tmp.path().join("work");
+        // Stale markers on the umbrella parent must never be attached.
+        std::fs::create_dir_all(umbrella.join(".memguard")).unwrap();
+        std::fs::create_dir_all(umbrella.join("memory")).unwrap();
+        std::fs::write(umbrella.join("memory/context.md"), "stale").unwrap();
+
+        // Sibling git repo makes `umbrella` an umbrella directory.
+        let sibling = umbrella.join("sibling");
+        std::fs::create_dir_all(sibling.join(".git")).unwrap();
+
+        // New, un-initialized project nested under the umbrella.
+        let newproj = umbrella.join("newproj");
+        let sub = newproj.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        assert!(is_umbrella_dir(&umbrella));
+        assert_eq!(discover_project_root(&sub), None);
+
+        let sm = StateManager::new(sub.clone());
+        let server = McpServer::new(Arc::new(sm));
+        let err = server.ensure_bootstrapped(None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Cannot determine project root"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(!newproj.join("memory").exists());
+        assert!(!newproj.join(".memguard").exists());
+        assert!(!sub.join("memory").exists());
+        assert!(!sub.join(".memguard").exists());
+    }
+
+    #[tokio::test]
+    async fn test_explicit_project_root_switches_between_repos_without_crosstalk() {
+        let f = make_umbrella_fixture();
+        let server = umbrella_server(&f).await;
+        let repo_a = f.repo_a.display().to_string();
+        let repo_b = f.repo_b.display().to_string();
+        let repo_a_canon = f.repo_a.canonicalize().unwrap();
+        let repo_b_canon = f.repo_b.canonicalize().unwrap();
+
+        // Bootstrap repo_a and commit an ADR.
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_bootstrap",
+                "arguments": {"project_root": repo_a}
+            })))
+            .await
+            .unwrap();
+        assert!(resp.get("isError").is_none(), "{:?}", resp);
+        assert_eq!(
+            parse_tool_json(&resp)["project_root"].as_str().unwrap_or(""),
+            display_path(&repo_a_canon)
+        );
+
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_commit_event",
+                "arguments": {
+                    "project_root": repo_a,
+                    "event_type": "AdrCommitted",
+                    "payload": {
+                        "id": "ADR-001",
+                        "title": "Use SQLite for local cache",
+                        "status": "Accepted",
+                        "context": "need embedded cache",
+                        "decision": "adopt sqlite",
+                        "tags": ["database"]
+                    }
+                }
+            })))
+            .await
+            .unwrap();
+        assert!(resp.get("isError").is_none(), "commit failed: {:?}", resp);
+        let commit_text = resp["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            commit_text.contains("Event successfully committed to runtime state (project_root:"),
+            "commit text should include project_root: {}",
+            commit_text
+        );
+
+        // Query repo_a sees the ADR.
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_query_memory",
+                "arguments": {"project_root": repo_a, "query_intent": "sqlite"}
+            })))
+            .await
+            .unwrap();
+        let parsed = parse_tool_json(&resp);
+        assert_eq!(parsed["total"], 1, "repo_a should recall its ADR: {}", parsed);
+        assert_eq!(parsed["memory_initialized"], true);
+        assert_eq!(
+            parsed["project_root"].as_str().unwrap_or(""),
+            display_path(&repo_a_canon)
+        );
+
+        // Bootstrap repo_b (switches, flushing repo_a to disk).
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_bootstrap",
+                "arguments": {"project_root": repo_b}
+            })))
+            .await
+            .unwrap();
+        assert!(resp.get("isError").is_none(), "{:?}", resp);
+        let parsed = parse_tool_json(&resp);
+        assert_eq!(parsed["memory_initialized"], true);
+        assert_eq!(
+            parsed["project_root"].as_str().unwrap_or(""),
+            display_path(&repo_b_canon)
+        );
+
+        // Query repo_b does not see repo_a's ADR.
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_query_memory",
+                "arguments": {"project_root": repo_b, "query_intent": "sqlite"}
+            })))
+            .await
+            .unwrap();
+        let parsed = parse_tool_json(&resp);
+        assert_eq!(
+            parsed["total"], 0,
+            "repo_b must not see repo_a memory: {}",
+            parsed
+        );
+        assert_eq!(
+            parsed["project_root"].as_str().unwrap_or(""),
+            display_path(&repo_b_canon)
+        );
+
+        // Switching back to repo_a still recalls ADR-001 (persisted on switch).
+        let resp = server
+            .handle_tools_call(Some(serde_json::json!({
+                "name": "runtime_query_memory",
+                "arguments": {"project_root": repo_a, "query_intent": "sqlite"}
+            })))
+            .await
+            .unwrap();
+        let parsed = parse_tool_json(&resp);
+        assert_eq!(
+            parsed["total"], 1,
+            "repo_a ADR should persist and be recalled: {}",
+            parsed
+        );
+        assert_eq!(
+            parsed["project_root"].as_str().unwrap_or(""),
+            display_path(&repo_a_canon)
+        );
+        assert_eq!(*server.state_manager.project_root.read().await, repo_a_canon);
+
+        // Raw disk check: repo_b memory must stay clean.
+        let b_decisions =
+            std::fs::read_to_string(f.repo_b.join("memory/decisions.md")).unwrap_or_default();
+        assert!(
+            !b_decisions.contains("SQLite"),
+            "repo_b memory was contaminated: {}",
+            b_decisions
+        );
+        let a_decisions =
+            std::fs::read_to_string(f.repo_a.join("memory/decisions.md")).unwrap_or_default();
+        assert!(
+            a_decisions.contains("SQLite"),
+            "repo_a decisions.md missing ADR: {}",
+            a_decisions
         );
     }
 }

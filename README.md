@@ -7,7 +7,7 @@
 > **The Muscle for MemGuard v4.**
 > A Git-Native, thread-safe Model Context Protocol (MCP) server written in Rust.
 
-`MemGuard MCP` is the capability engine behind the MemGuard v4 architecture. It manages the physical reading, concurrent writing, validation guarding, and semantic indexing of your agent's memory trees. V4 introduces full lifecycle management: automatic archival of completed tasks, ADR state machine with 5 statuses, a Validation Framework, and an inverted search index. V0.5.0 adds TaskIndex for O(1) task lookup, `runtime_task_lookup` tool, and Bootstrap Health metrics.
+`MemGuard MCP` is the capability engine behind the MemGuard v4 architecture. It manages the physical reading, concurrent writing, validation guarding, and semantic indexing of your agent's memory trees. V4 introduces full lifecycle management: automatic archival of completed tasks, ADR state machine with 5 statuses, a Validation Framework, and an inverted search index. V0.5.0 adds TaskIndex for O(1) task lookup, `runtime_task_lookup` tool, and Bootstrap Health metrics. V0.6.2 adds multi-repo umbrella workspace support (with per-tool `project_root` targeting and read-only greenfield protection), fixes project-root priority (`MEMGUARD_PROJECT_ROOT` now beats the client workspace root), adds MCP protocol version `2025-11-25`, and fixes Chinese / CJK and mixed-language memory retrieval.
 
 ⚠️ **Crucial Requirement:** This is the execution runtime. To govern *when* and *how* the agent calls these tools, you **must** install the companion behavioral contract: [memguard Core Specification](https://github.com/liuhengyuan666/memguard).
 
@@ -24,7 +24,9 @@
 - **Validation Framework**: Pre-mutation validation via `ValidatorRegistry` with 7 concrete validators (duplicate task ID, empty ID, ADR conflict, rejected repeat, invalid transition, task terminal transition, superseded-by required).
 - **TaskIndex & Task Lookup (v0.5.0)**: O(1) task ID lookup across active, done, and archived tasks via `runtime_task_lookup`. Eliminates ambiguous "Task not found" errors.
 - **Bootstrap Health (v0.5.0)**: `runtime_bootstrap` returns `memory_health` snapshot (ADR/task/trap counts) so agents gauge project maturity at a glance.
-- **Inverted Search Index**: O(1) term-based pre-filtering for `query_memory` with behavioral parity to the legacy brute-force scorer.
+- **Inverted Search Index**: O(1) term-based pre-filtering for `query_memory` with behavioral parity to the legacy brute-force scorer. v0.6.2 adds character-based n-gram matching plus CJK bigram and mixed CN/EN tokenization so Chinese queries (including natural-language questions) recall ADRs and traps correctly.
+- **Multi-Repo Workspace Support (v0.6.2)**: detects umbrella directories (no `.git` at the workspace root, one or more child git repositories). Never writes memory into the umbrella folder; every tool accepts an optional absolute `project_root` to target the repository relevant to the current task, and response payloads echo `project_root` / `workspace_mode` / `umbrella_root`.
+- **Read-Only Greenfield Protection (v0.6.2)**: `runtime_query_memory`, `runtime_task_lookup`, and `runtime_bootstrap({"create_if_missing": false})` do not create `memory/` or `.memguard/` for an uninitialized repository; they return an empty read-only result with `memory_initialized: false`.
 - **Manual Cleanup CLI**: `memguard cleanup --dry-run` scans memory for hygiene issues (stale ADRs, done tasks, duplicates) with backup + interactive confirmation.
 
 ---
@@ -62,7 +64,7 @@ npm install -g @henry_lhy/memguard-mcp
 ```
 
 The npm package downloads a prebuilt release binary; for the newest fixes
-(including the v0.6.1 bootstrap hardening) build from source or wait for a
+(including the v0.6.2 multi-repo and CJK search fixes) build from source or wait for a
 release tag.
 
 ---
@@ -73,10 +75,10 @@ Once mounted via JSON-RPC over Stdio, `memguard-mcp` exposes 4 atomic capabiliti
 
 | Tool | Function | Key Parameters |
 |---|---|---|
-| `runtime_bootstrap` | Reads `memory/*.md`, rebuilds cache, returns summary with phase, constraints, `adr_count`/`trap_count`, latest ADR, active tasks, and the resolved `project_root` | `project_root` (optional) |
-| `runtime_commit_event` | Unified state change entrypoint: TaskCreated / TaskUpdated / AdrCommitted / TrapRecorded / PhaseChanged (phase names are auto-canonicalized) | `event_type` + `payload` |
-| `runtime_query_memory` | Keyword search over decisions and traps | `query_intent` (required), `limit` (optional, default 3) |
-| `runtime_task_lookup` | Look up a task by ID across active, done, and archived sources (v0.5.0) | `task_id` (required) |
+| `runtime_bootstrap` | Reads `memory/*.md`, rebuilds cache, returns summary with phase, constraints, `adr_count`/`trap_count`, latest ADR, active tasks, `project_root`, `memory_initialized`, `workspace_mode`, and optional `umbrella_root` | `project_root` (optional), `create_if_missing` (optional, default `true`) |
+| `runtime_commit_event` | Unified state change entrypoint: TaskCreated / TaskUpdated / AdrCommitted / TrapRecorded / PhaseChanged (phase names are auto-canonicalized) | `event_type` + `payload`, `project_root` (optional) |
+| `runtime_query_memory` | Keyword/fuzzy search over decisions and traps (supports CJK and mixed CN/EN queries) | `query_intent` (required), `limit` (optional, default 3), `include_stale` (optional), `project_root` (optional) |
+| `runtime_task_lookup` | Look up a task by ID across active, done, and archived sources (v0.5.0) | `task_id` (required), `project_root` (optional) |
 
 > Agent **should not** call these tools directly — the Skill layer (SKILL.md) tells the Agent *when* to invoke them. See the companion [memguard Skill](https://github.com/liuhengyuan666/memguard) for the SOP.
 
@@ -115,13 +117,27 @@ slashes or escaped backslashes in JSON on Windows).
   `skills.urls`) and add the `AGENTS.md` anchor — see the memguard repo's
   `adapters/kilo/README.md` for the full walkthrough.
 
-Project-root resolution (v0.6.1+): explicit `project_root` tool arg → MCP
-client workspace root (`workspaceFolders` / `rootUri`) → `MEMGUARD_PROJECT_ROOT`
-→ startup CWD with project markers (`.git`, `memory/`, `.memguard/`,
-`.kilo/kilo.jsonc`, `kilo.jsonc`) → upward discovery from CWD. The user's home
-directory is never treated as a project root. If no root can be determined,
-tools return a clear error instead of creating `memory/` in an arbitrary
-directory.
+Project-root resolution (v0.6.2, in strict precedence order):
+
+1. explicit `project_root` tool argument (any of the 4 tools)
+2. `MEMGUARD_PROJECT_ROOT` environment variable (trimmed; empty/whitespace ignored)
+3. MCP client workspace root (`workspaceFolders` / `rootUri`) — ignored if it is the
+   user's home directory; treated as a multi-repo umbrella if it has no `.git`
+   but contains child git repositories
+4. startup CWD — ignored if it is the user's home directory; detected as a
+   multi-repo umbrella the same way; otherwise accepted if it has a project
+   marker (`.git`, `memory/`, `.memguard/`, `.kilo/kilo.jsonc`, `kilo.jsonc`)
+5. upward discovery from CWD — stops before the home directory / its ancestors
+   and stops immediately at any multi-repo umbrella directory
+6. if none matches, tools return a clear error (`Cannot determine project root ...`)
+   instead of creating `memory/` in an arbitrary directory.
+
+The user's home directory is never treated as a project root. In a multi-repo
+umbrella workspace, `runtime_bootstrap({})` returns `workspace_mode: "multi_repo"`
+plus `discovered_repos` (each with `name`, `path`, `has_memory`, `has_knowledge`)
+without writing anything; call `runtime_bootstrap({"project_root": "<repo_path>"})`
+for the repository relevant to the task, and pass `project_root` on every tool
+call to avoid writing to sibling repositories or the umbrella folder.
 
 ### OpenCode Configuration (`opencode.json`)
 
@@ -152,16 +168,31 @@ directory.
 
 ---
 
-## 🔄 Runtime Behavior (v0.6.1)
+## 🔄 Runtime Behavior (v0.6.2)
 
 - `initialize` is **side-effect free**: it records the client workspace root and
-  negotiates the protocol version (`2024-11-05` / `2025-03-26` / `2025-06-18`),
-  but does not create `memory/` or `.memguard/`.
+  negotiates the protocol version (`2024-11-05` / `2025-03-26` / `2025-06-18` /
+  `2025-11-25`; unknown versions fall back to the latest supported version,
+  `2025-11-25`), but does not create `memory/` or `.memguard/`.
 - Bootstrapping happens lazily on the first `tools/call`. `tools/list` and
   `ping` never write to disk, and shutdown flushes are no-ops until a project
   root has been loaded.
-- `runtime_bootstrap` returns `project_root` so agents can verify they are
-  writing to the right workspace.
+- Each repository is loaded/switched at most once per tool call; there is no
+  double `switch_project`.
+- `runtime_bootstrap` returns `project_root`, `memory_initialized`,
+  `workspace_mode` (`"single_repo"` or `"multi_repo"`), and `umbrella_root`
+  when detected, so agents can verify they are writing to the right workspace.
+- Multi-repo umbrella workspaces: calls without `project_root` never write to
+  disk. `runtime_bootstrap` returns the discovered repository list; the other
+  three tools return a structured `multi_repo_target_required` error asking for
+  an explicit `project_root`.
+- Read-only greenfield guard: `runtime_query_memory`, `runtime_task_lookup`, and
+  `runtime_bootstrap` with `create_if_missing: false` against an uninitialized
+  repository return empty results with `memory_initialized: false` and perform
+  no disk writes.
+- `runtime_query_memory` and `runtime_task_lookup` responses include
+  `project_root` and `memory_initialized`; `runtime_commit_event` success text
+  includes the active `project_root`.
 - Malformed `TaskCreated` / `AdrCommitted` payloads return structured
   `required_fields` hints matching the actual schema.
 
