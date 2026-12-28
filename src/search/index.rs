@@ -1,5 +1,5 @@
 use crate::models::{ADR, AdrStatus, Trap};
-use crate::search::scorer::score_match_v3;
+use crate::search::scorer::{extract_cjk_bigrams, is_cjk, score_match_v3, split_mixed_tokens};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -60,11 +60,20 @@ impl SearchIndex {
                     }
                 }
             }
-            // Tags are indexed individually (already lowercase for lookup).
+            // Tags are indexed individually (already lowercase for lookup),
+            // plus tokenized sub-tokens (CJK bigrams etc.) for O(1) recall.
             for tag in &adr.tags {
                 let t = tag.to_lowercase();
                 if seen.insert(t.clone()) {
                     terms.entry(t).or_default().push((EntryType::Adr, idx));
+                }
+                for token in tokenize_field(tag) {
+                    if seen.insert(token.clone()) {
+                        terms
+                            .entry(token)
+                            .or_default()
+                            .push((EntryType::Adr, idx));
+                    }
                 }
             }
         }
@@ -152,8 +161,19 @@ impl SearchIndex {
         let mut candidate_set: HashSet<(EntryType, usize)> = HashSet::new();
         let mut any_index_match = false;
 
-        for token in &tokens {
-            if let Some(entries) = self.terms.get(*token) {
+        let mut lookup_terms: Vec<String> =
+            tokens.iter().map(|t| t.to_string()).collect();
+        for seg in split_mixed_tokens(&query_lower) {
+            lookup_terms.push(seg);
+        }
+        for bg in extract_cjk_bigrams(&query_lower) {
+            lookup_terms.push(bg);
+        }
+        lookup_terms.sort();
+        lookup_terms.dedup();
+
+        for token in &lookup_terms {
+            if let Some(entries) = self.terms.get(token) {
                 any_index_match = true;
                 for &(entry_type, idx) in entries {
                     candidate_set.insert((entry_type, idx));
@@ -293,13 +313,39 @@ fn days_to_ymd(mut days: i64) -> (i64, u32, u32) {
 /// non-alphanumeric characters (e.g. punctuation).  Matches the query
 /// tokenization in `score_match_v3` (split_whitespace + to_lowercase).
 fn tokenize_field(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .map(|t| {
-            t.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|t| !t.is_empty())
-        .collect()
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let push_unique = |token: String, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if seen.insert(token.clone()) {
+            out.push(token);
+        }
+    };
+
+    for t in text.split_whitespace() {
+        let token = t
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        if !token.is_empty() {
+            push_unique(token, &mut out, &mut seen);
+        }
+    }
+
+    if text.chars().any(is_cjk) {
+        for seg in split_mixed_tokens(text) {
+            if seg.chars().any(is_cjk) {
+                let bigrams = extract_cjk_bigrams(&seg);
+                push_unique(seg, &mut out, &mut seen);
+                for bg in bigrams {
+                    push_unique(bg, &mut out, &mut seen);
+                }
+            } else {
+                push_unique(seg, &mut out, &mut seen);
+            }
+        }
+    }
+
+    out
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -574,5 +620,94 @@ mod tests {
             !results.is_empty(),
             "should find results for common terms in 500 items"
         );
+    }
+
+    // ── CJK / mixed-language retrieval tests ────────────────────────────
+
+    fn cjk_adr() -> ADR {
+        ADR {
+            id: "ADR-100".into(),
+            title: "本项目数据库使用 PostgreSQL".into(),
+            status: AdrStatus::Accepted,
+            context: "后端需要可靠的关系型存储".into(),
+            decision: "采用 PostgreSQL 作为主数据库".into(),
+            tags: vec!["数据库".into()],
+        }
+    }
+
+    #[test]
+    fn test_cjk_search_pure_chinese_term() {
+        let adrs = vec![cjk_adr()];
+        let traps = vec![trap("连接池泄漏")];
+        let index = SearchIndex::build(&adrs, &traps);
+
+        let results = indexed_search(&index, "数据库", 10, false);
+        assert!(
+            results.iter().any(|(_, id)| id == "ADR-100"),
+            "pure Chinese query should recall ADR, got {:?}",
+            results
+        );
+    }
+
+    #[test]
+    fn test_cjk_search_natural_language_question() {
+        let adrs = vec![cjk_adr()];
+        let traps = vec![trap("连接池泄漏")];
+        let index = SearchIndex::build(&adrs, &traps);
+
+        let query = "上次的数据库决策是什么";
+        let ix = indexed_search(&index, query, 10, false);
+        let bf = brute_force(&adrs, &traps, query, false);
+        assert!(
+            ix.iter().any(|(_, id)| id == "ADR-100"),
+            "natural-language Chinese query should recall ADR, got {:?}",
+            ix
+        );
+        assert_eq!(bf.len(), ix.len(), "brute-force/indexed count mismatch");
+        for ((bs, bi), (is, ii)) in bf.iter().zip(ix.iter()) {
+            assert_eq!(bi, ii);
+            assert!((bs - is).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn test_cjk_search_mixed_chinese_english_query() {
+        let adrs = vec![cjk_adr()];
+        let traps = vec![trap("连接池泄漏")];
+        let index = SearchIndex::build(&adrs, &traps);
+
+        let query = "PostgreSQL数据库";
+        let ix = indexed_search(&index, query, 10, false);
+        let bf = brute_force(&adrs, &traps, query, false);
+        assert!(
+            ix.iter().any(|(_, id)| id == "ADR-100"),
+            "mixed CN/EN query should recall ADR, got {:?}",
+            ix
+        );
+        assert_eq!(bf.len(), ix.len());
+    }
+
+    #[test]
+    fn test_cjk_search_unrelated_query_returns_empty() {
+        let adrs = vec![cjk_adr()];
+        let traps = vec![trap("连接池泄漏")];
+        let index = SearchIndex::build(&adrs, &traps);
+
+        let results = index.search("花园里的玫瑰花", 10, false);
+        assert!(
+            results.is_empty(),
+            "unrelated Chinese query should return no results, got {}",
+            results.len()
+        );
+    }
+
+    #[test]
+    fn test_cjk_terms_indexed_with_bigrams() {
+        let adrs = vec![cjk_adr()];
+        let index = SearchIndex::build(&adrs, &[]);
+        assert!(index.terms.contains_key("数据库"));
+        assert!(index.terms.contains_key("数据"));
+        assert!(index.terms.contains_key("据库"));
+        assert!(index.terms.contains_key("postgresql"));
     }
 }
